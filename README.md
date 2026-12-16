@@ -18,7 +18,7 @@ Use `scripts/init_pentest_project.py` to generate a local pentest project with:
 python3 scripts/init_pentest_project.py
 ```
 
-✅ Use this to create `/projects/engagement-name/` locally — safely outside Git tracking.
+✅ Use this to create `projects/<engagement-name>/` in the current directory. Spaces in the name are replaced with underscores. The generated `.gitignore` keeps `loot/`, `artifacts/`, and `screenshots/` out of git.
 
 ## 🚨 Use Responsibly
 Only use this repo in environments where you have **explicit authorization** to test. This is not legal advice. If you misuse it, Britney will not save you.
