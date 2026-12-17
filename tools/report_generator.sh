@@ -126,52 +126,97 @@ log_warning() {
     echo "[!] $1"
 }
 
-# ===== CVE Database Integration =====
-setup_cve_database() {
-    log_info "Setting up CVE database integration..."
-    
-    # Create CVE cache directory
-    mkdir -p "$workspace/cve_cache"
-    
-    # Check if CVE database is already cloned
-    if [ ! -d "$workspace/cve_cache/cvelistV5" ]; then
-        log_info "Cloning CVE database from GitHub..."
-        git clone https://github.com/CVEProject/cvelistV5.git "$workspace/cve_cache/cvelistV5" 2>/dev/null
-        if [ $? -ne 0 ]; then
-            log_warning "Failed to clone CVE database. CVE information will be limited."
-            return 1
-        fi
+# grep -c exits 1 when nothing matches. Pairing it with `|| echo 0` stores
+# both lines ("0" and "0"), which breaks later arithmetic.
+count_pattern() {
+    local file="$1"
+    local pattern="$2"
+    local count
+    count=$(grep -E -c "$pattern" "$file" 2>/dev/null || true)
+    count=${count//[!0-9]/}
+    if [ -z "$count" ]; then
+        echo 0
     else
-        log_info "Updating existing CVE database..."
-        cd "$workspace/cve_cache/cvelistV5"
-        git pull origin main 2>/dev/null
-        cd - > /dev/null
+        echo "$count"
     fi
-    
-    log_success "CVE database ready"
+}
+
+# ===== CVE Database Integration =====
+# cvelistV5 stores a record at cves/<year>/<id/1000>xxx/<CVE-ID>.json.
+# A full clone of that repo has no timeout and the old flat path 404s.
+cve_record_relpath() {
+    local cve_id="$1"
+    local year number bucket
+    year=${cve_id#CVE-}
+    year=${year%%-*}
+    number=${cve_id##*-}
+    case "$year" in
+        [0-9][0-9][0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    case "$number" in
+        *[!0-9]*|"") return 1 ;;
+    esac
+    number=$((10#$number))
+    bucket=$((number / 1000))
+    printf 'cves/%s/%sxxx/%s.json\n' "$year" "$bucket" "$cve_id"
+}
+
+setup_cve_database() {
+    log_info "Preparing CVE record cache..."
+    mkdir -p "$workspace/cve_cache"
+    if ! command -v curl >/dev/null 2>&1; then
+        log_warning "curl is not installed. CVE information will be limited."
+        return 1
+    fi
+    log_success "CVE record cache ready"
+}
+
+cache_cve_record() {
+    local cve_id="$1"
+    local relpath cached url
+    relpath=$(cve_record_relpath "$cve_id") || return 1
+    cached="$workspace/cve_cache/$relpath"
+    if [ -s "$cached" ]; then
+        printf '%s\n' "$cached"
+        return 0
+    fi
+    mkdir -p "$(dirname "$cached")"
+    url="https://raw.githubusercontent.com/CVEProject/cvelistV5/main/${relpath}"
+    if curl -fsS --max-time 20 -o "$cached" "$url" 2>/dev/null; then
+        printf '%s\n' "$cached"
+        return 0
+    fi
+    rm -f "$cached"
+    return 1
 }
 
 get_cve_info() {
     local cve_id="$1"
-    local cve_file="$workspace/cve_cache/cvelistV5/cves/$cve_id.json"
-    
-    if [ -f "$cve_file" ]; then
-        # Extract CVE information using jq if available
-        if command -v jq &> /dev/null; then
-            local description=$(jq -r '.containers.cna.descriptions[0].value' "$cve_file" 2>/dev/null)
-            local severity=$(jq -r '.containers.cna.metrics[0].cvssV3_1.baseSeverity' "$cve_file" 2>/dev/null)
-            local score=$(jq -r '.containers.cna.metrics[0].cvssV3_1.baseScore' "$cve_file" 2>/dev/null)
-            
-            echo "CVE: $cve_id"
-            echo "Severity: $severity (Score: $score)"
-            echo "Description: $description"
-        else
-            # Fallback to grep for basic info
-            echo "CVE: $cve_id"
-            echo "Description: $(grep -o '"value": "[^"]*"' "$cve_file" | head -1 | cut -d'"' -f4)"
-        fi
+    local cve_file description severity score
+    if ! cve_file=$(cache_cve_record "$cve_id"); then
+        echo "CVE: $cve_id (Information not available)"
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        description=$(jq -r '.containers.cna.descriptions[0].value // empty' "$cve_file" 2>/dev/null)
+        # CVSS may be on the CNA record or an ADP container, and metrics[0]
+        # is not always the CVSS object.
+        read -r severity score < <(jq -r '
+            [
+              (.containers.cna.metrics // [])[],
+              ((.containers.adp // [])[] | (.metrics // [])[])
+            ]
+            | map(.cvssV3_1 // .cvssV3_0 // .cvssV4_0 // empty)
+            | .[0] // {}
+            | "\(.baseSeverity // "unknown") \(.baseScore // "unknown")"
+        ' "$cve_file" 2>/dev/null)
+        echo "CVE: $cve_id"
+        echo "Severity: ${severity:-unknown} (Score: ${score:-unknown})"
+        echo "Description: ${description:-Information not available}"
     else
-        echo "CVE: $cve_id (Information not available in local database)"
+        echo "CVE: $cve_id"
+        echo "Description: $(grep -o '"value": "[^"]*"' "$cve_file" | head -1 | cut -d'"' -f4)"
     fi
 }
 
@@ -253,12 +298,12 @@ process_exploitation_data() {
     # Extract vulnerability findings
     if [ -f "$EXPLOITATION_DIR/web/nuclei_results.txt" ]; then
         cp "$EXPLOITATION_DIR/web/nuclei_results.txt" "$workspace/evidence/web_vulnerabilities.txt"
-        WEB_VULNS_COUNT=$(grep -c "critical\|high" "$EXPLOITATION_DIR/web/nuclei_results.txt" 2>/dev/null || echo 0)
+        WEB_VULNS_COUNT=$(count_pattern "$EXPLOITATION_DIR/web/nuclei_results.txt" "critical|high")
     fi
     
     if [ -f "$EXPLOITATION_DIR/infrastructure/nuclei_network_results.txt" ]; then
         cp "$EXPLOITATION_DIR/infrastructure/nuclei_network_results.txt" "$workspace/evidence/infrastructure_vulnerabilities.txt"
-        INFRA_VULNS_COUNT=$(grep -c "critical\|high" "$EXPLOITATION_DIR/infrastructure/nuclei_network_results.txt" 2>/dev/null || echo 0)
+        INFRA_VULNS_COUNT=$(count_pattern "$EXPLOITATION_DIR/infrastructure/nuclei_network_results.txt" "critical|high")
     fi
     
     # Process default credentials findings
@@ -431,8 +476,12 @@ generate_report() {
     
     report_file="$workspace/reports/pentest_report.md"
     
-    # Get engagement dates
-    engagement_start=$(date -d "7 days ago" +"%Y-%m-%d")
+    # Get engagement dates. date -d is GNU-only; Darwin needs -v.
+    if [ "$OS_TYPE" = "mac" ]; then
+        engagement_start=$(date -v-7d +"%Y-%m-%d")
+    else
+        engagement_start=$(date -d "7 days ago" +"%Y-%m-%d")
+    fi
     engagement_end=$(date +"%Y-%m-%d")
     
     {
@@ -550,7 +599,7 @@ generate_report() {
         echo "### Report Metadata"
         echo "- **Report Version**: 1.0"
         echo "- **Generated By**: Report Generator v1.0"
-        echo "- **CVE Database Version**: $(date -r "$workspace/cve_cache/cvelistV5" 2>/dev/null || echo 'Unknown')"
+        echo "- **CVE Records**: fetched on demand from https://github.com/CVEProject/cvelistV5 (cache: \`$workspace/cve_cache/\`)"
         echo ""
         
     } > "$report_file"
@@ -562,7 +611,7 @@ generate_report() {
 convert_format() {
     if [ "$OUTPUT_FORMAT" = "html" ]; then
         log_info "Converting to HTML format..."
-        pandoc "$workspace/reports/pentest_report.md" -o "$workspace/reports/pentest_report.html" --standalone --css="$workspace/style.css"
+        pandoc "$workspace/reports/pentest_report.md" -o "$workspace/reports/pentest_report.html" --standalone
         log_success "HTML report: $workspace/reports/pentest_report.html"
     elif [ "$OUTPUT_FORMAT" = "pdf" ]; then
         log_info "Converting to PDF format..."
@@ -593,7 +642,7 @@ main() {
         echo "    - PDF Report: $workspace/reports/pentest_report.pdf"
     fi
     echo "    - Evidence Files: $workspace/evidence/"
-    echo "    - CVE Database: $workspace/cve_cache/cvelistV5/"
+    echo "    - CVE cache: $workspace/cve_cache/"
     
     [ -s "$error_log" ] && log_error "Errors logged to: $error_log" || rm -f "$error_log"
 }
